@@ -8,7 +8,7 @@ import java.util.Map;
 import java.util.Set;
 
 @RestController
-@RequestMapping("/api/empresas")
+@RequestMapping("/api/empresa")
 public class EmpresaPublicarController {
 
     private final JdbcTemplate jdbc;
