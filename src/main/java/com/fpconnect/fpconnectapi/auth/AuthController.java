@@ -389,3 +389,4 @@ public class AuthController {
                 "El correo, código o CIF ya está registrado.");
     }
 }
+//prueba
