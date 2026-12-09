@@ -9,6 +9,10 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.concurrent.ConcurrentHashMap;
 import java.text.Normalizer;
 import java.util.*;
 import java.util.regex.Pattern;
@@ -18,6 +22,8 @@ import java.util.regex.Pattern;
 public class AuthController {
     private final JdbcTemplate jdbc;
     private final BCryptPasswordEncoder encoder = new BCryptPasswordEncoder();
+    private final Map<String, Sesion> sesiones = new ConcurrentHashMap<>();
+    private final SecureRandom random = new SecureRandom();
     private static final Pattern EMAIL =
             Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
     public AuthController(JdbcTemplate jdbc) {
@@ -56,6 +62,17 @@ public class AuthController {
     public record DatosLogin(
             String email,
             String contrasena,
+            String tipoCuenta
+    ) {}
+
+    private record Sesion(
+            Long idUsuario,
+            String tipoCuenta,
+            Instant caducidad
+    ) {}
+
+    public record UsuarioAutenticado(
+            Long idUsuario,
             String tipoCuenta
     ) {}
 
@@ -255,55 +272,92 @@ public class AuthController {
 
     // INICIO DE SESION DE LOS TRES TIPOS DE CUENTA
     @PostMapping("/login")
-    public ResponseEntity<?> login(@RequestBody DatosLogin datos) {
+    public ResponseEntity<?> iniciarSesion(@RequestBody DatosLogin datos) {
         if (datos == null
-                || datos.email() == null
-                || datos.contrasena() == null
-                || datos.tipoCuenta() == null) {
+                || datos.email() == null || datos.email().isBlank()
+                || datos.contrasena() == null || datos.contrasena().isBlank()
+                || datos.tipoCuenta() == null || datos.tipoCuenta().isBlank()) {
             return error(HttpStatus.BAD_REQUEST,
                     "Introduce correo, contraseña y tipo de cuenta");
         }
+
         String tipo = datos.tipoCuenta().trim().toUpperCase(Locale.ROOT);
-        if (!Set.of("ESTUDIANTE", "EMPRESA", "CENTRO_EDUCATIVO")
-                .contains(tipo)) {
-            return error(HttpStatus.BAD_REQUEST,
-                    "Tipo de cuenta no válido");
+        if (!Set.of("ESTUDIANTE", "EMPRESA", "CENTRO_EDUCATIVO").contains(tipo)) {
+            return error(HttpStatus.BAD_REQUEST, "Tipo de cuenta no válido");
         }
+
         List<Map<String, Object>> usuarios = jdbc.queryForList("""
-                SELECT id_usuario, contrasena_hash,
+                SELECT id_usuario AS "idUsuario",
+                       contrasena_hash AS "contrasenaHash",
                        tipo_cuenta::text AS "tipoCuenta"
                 FROM fpconnect.usuario
                 WHERE LOWER(email) = LOWER(?)
-                """,
-                datos.email().trim()
-        );
+                """, datos.email().trim());
+
         if (usuarios.isEmpty()) {
             return error(HttpStatus.UNAUTHORIZED,
                     "Correo o contraseña incorrectos");
         }
+
         Map<String, Object> usuario = usuarios.get(0);
         String tipoGuardado = (String) usuario.get("tipoCuenta");
-        String hash = (String) usuario.get("contrasena_hash");
-        if (!tipo.equals(tipoGuardado)) {
+        String hash = (String) usuario.get("contrasenaHash");
+
+        if (!tipo.equals(tipoGuardado) || hash == null) {
             return error(HttpStatus.UNAUTHORIZED,
                     "Correo o contraseña incorrectos");
         }
+
         boolean coincide;
-        try {coincide = encoder.matches(datos.contrasena(), hash);
-        } catch (IllegalArgumentException e) {
+        try {
+            coincide = encoder.matches(datos.contrasena(), hash);
+        } catch (IllegalArgumentException ex) {
             coincide = false;
         }
-
         if (!coincide) {
-            return error(HttpStatus.UNAUTHORIZED, "Correo o contraseña incorrectos");
+            return error(HttpStatus.UNAUTHORIZED,
+                    "Correo o contraseña incorrectos");
         }
-        Long idUsuario =
-                ((Number) usuario.get("id_usuario")).longValue();
-        return ResponseEntity.ok(
-                respuesta(idUsuario, tipoGuardado,
-                        "Inicio de sesión correcto")
+
+        Long idUsuario = ((Number) usuario.get("idUsuario")).longValue();
+        byte[] bytes = new byte[32];
+        random.nextBytes(bytes);
+        String token = Base64.getUrlEncoder()
+                .withoutPadding()
+                .encodeToString(bytes);
+
+        sesiones.put(token, new Sesion(
+                idUsuario,
+                tipoGuardado,
+                Instant.now().plus(1, ChronoUnit.HOURS)
+        ));
+
+        Map<String, Object> respuesta =
+                respuesta(idUsuario, tipoGuardado, "Inicio de sesión correcto");
+        respuesta.put("token", token);
+        return ResponseEntity.ok(respuesta);
+    }
+
+    // IDENTIFICAR AL USUARIO A PARTIR DEL TOKEN
+    public UsuarioAutenticado obtenerUsuarioAutenticado(String autorizacion) {
+        if (autorizacion == null || !autorizacion.startsWith("Bearer ")) {
+            return null;
+        }
+        String token = autorizacion.substring(7);
+        Sesion sesion = sesiones.get(token);
+        if (sesion == null) {
+            return null;
+        }
+        if (!Instant.now().isBefore(sesion.caducidad())) {
+            sesiones.remove(token);
+            return null;
+        }
+        return new UsuarioAutenticado(
+                sesion.idUsuario(),
+                sesion.tipoCuenta()
         );
     }
+
     // VALIDACIONES Y METODOS AUXILIARES
     private String validarCuenta(
             String email,
