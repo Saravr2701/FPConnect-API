@@ -57,7 +57,9 @@ public class AuthController {
             String ciclo,
             String email,
             String contrasena,
-            Boolean aceptaTerminos
+            Boolean aceptaTerminos,
+            String descripcion,
+            List<Long> habilidades
     ) {}
     public record DatosLogin(
             String email,
