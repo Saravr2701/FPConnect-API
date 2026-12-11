@@ -7,7 +7,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
-
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Instant;
@@ -29,7 +28,6 @@ public class AuthController {
     public AuthController(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
-    // DATOS QUE RECIBIMOS DE ANDROID
     public record DatosRegistroCentro(
             String nombre,
             String codigo,
@@ -66,19 +64,15 @@ public class AuthController {
             String contrasena,
             String tipoCuenta
     ) {}
-
     private record Sesion(
             Long idUsuario,
             String tipoCuenta,
             Instant caducidad
     ) {}
-
     public record UsuarioAutenticado(
             Long idUsuario,
             String tipoCuenta
     ) {}
-
-    // REGISTRO CENTRO EDUCATIVO
     @PostMapping("/registro/centro")
     @Transactional
     public ResponseEntity<?> registrarCentro(@RequestBody DatosRegistroCentro datos) {
@@ -140,7 +134,6 @@ public class AuthController {
                 .body(respuesta(idUsuario, "CENTRO_EDUCATIVO",
                         "Centro educativo registrado correctamente"));
     }
-    // REGISTRO EMPRESA
     @PostMapping("/registro/empresa")
     @Transactional
     public ResponseEntity<?> registrarEmpresa(
@@ -189,7 +182,6 @@ public class AuthController {
                 .body(respuesta(idUsuario, "EMPRESA",
                         "Empresa registrada correctamente"));
     }
-    // REGISTRO ESTUDIANTE
     @PostMapping("/registro/estudiante")
     @Transactional
     public ResponseEntity<?> registrarEstudiante(@RequestBody DatosRegistroEstudiante datos) {
@@ -214,7 +206,6 @@ public class AuthController {
         } catch (IllegalArgumentException e) {
             return error(HttpStatus.BAD_REQUEST, e.getMessage());
         }
-        // Buscar el centro escrito en el formulario
         List<Map<String, Object>> centros = jdbc.queryForList("""
                 SELECT id_usuario, ciudad, pais
                 FROM fpconnect.centro_educativo
@@ -234,11 +225,27 @@ public class AuthController {
         Long idCentro = ((Number) centro.get("id_usuario")).longValue();
         String ciudad = (String) centro.get("ciudad");
         String pais = (String) centro.get("pais");
-
-        // Separar los apellidos en dos campos
         String[] apellidos = datos.apellidos().trim().split("\\s+", 2);
         String apellido1 = apellidos[0];
         String apellido2 = apellidos.length > 1 ? apellidos[1] : "";
+        // test exits habilidades
+        if (datos.habilidades() != null) {
+            for (Long idHabilidad : datos.habilidades()) {
+                if (idHabilidad == null || idHabilidad <= 0) {
+                    return error(HttpStatus.BAD_REQUEST, "Habilidad no válida");
+                }
+                Boolean existe = jdbc.queryForObject("""
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM fpconnect.habilidad
+                            WHERE id_habilidad = ?
+                        )
+                        """, Boolean.class, idHabilidad);
+                if (!Boolean.TRUE.equals(existe)) {
+                    return error(HttpStatus.BAD_REQUEST, "Habilidad no válida");
+                }
+            }
+        }
         Long idUsuario = jdbc.queryForObject("""
                 INSERT INTO fpconnect.usuario
                     (email, contrasena_hash, tipo_cuenta,
@@ -253,9 +260,9 @@ public class AuthController {
         jdbc.update("""
                 INSERT INTO fpconnect.estudiante
                     (id_usuario, nombre, apellido1, apellido2,
-                     ciudad, pais, id_usuario_centro, estudios)
+                     ciudad, pais, id_usuario_centro, estudios, descripcion)
                 VALUES (?, ?, ?, ?, ?, ?, ?,
-                        CAST(? AS fpconnect.estudios_enum))
+                        CAST(? AS fpconnect.estudios_enum), ?)
                 """,
                 idUsuario,
                 datos.nombre().trim(),
@@ -264,15 +271,23 @@ public class AuthController {
                 ciudad,
                 pais,
                 idCentro,
-                ciclo
+                ciclo,
+                opcional(datos.descripcion())
         );
+        if (datos.habilidades() != null) {
+            for (Long idHabilidad : datos.habilidades()) {
+                jdbc.update("""
+                        INSERT INTO fpconnect.estudiante_habilidad
+                            (id_usuario_estudiante, id_habilidad)
+                        VALUES (?, ?)
+                        ON CONFLICT DO NOTHING
+                        """, idUsuario, idHabilidad);
+            }
+        }
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(respuesta(idUsuario, "ESTUDIANTE",
                         "Estudiante registrado correctamente"));
     }
-
-
-    // INICIO DE SESION DE LOS TRES TIPOS DE CUENTA
     @PostMapping("/login")
     public ResponseEntity<?> iniciarSesion(@RequestBody DatosLogin datos) {
         if (datos == null
@@ -282,12 +297,10 @@ public class AuthController {
             return error(HttpStatus.BAD_REQUEST,
                     "Introduce correo, contraseña y tipo de cuenta");
         }
-
         String tipo = datos.tipoCuenta().trim().toUpperCase(Locale.ROOT);
         if (!Set.of("ESTUDIANTE", "EMPRESA", "CENTRO_EDUCATIVO").contains(tipo)) {
             return error(HttpStatus.BAD_REQUEST, "Tipo de cuenta no válido");
         }
-
         List<Map<String, Object>> usuarios = jdbc.queryForList("""
                 SELECT id_usuario AS "idUsuario",
                        contrasena_hash AS "contrasenaHash",
@@ -295,21 +308,17 @@ public class AuthController {
                 FROM fpconnect.usuario
                 WHERE LOWER(email) = LOWER(?)
                 """, datos.email().trim());
-
         if (usuarios.isEmpty()) {
             return error(HttpStatus.UNAUTHORIZED,
                     "Correo o contraseña incorrectos");
         }
-
         Map<String, Object> usuario = usuarios.get(0);
         String tipoGuardado = (String) usuario.get("tipoCuenta");
         String hash = (String) usuario.get("contrasenaHash");
-
         if (!tipo.equals(tipoGuardado) || hash == null) {
             return error(HttpStatus.UNAUTHORIZED,
                     "Correo o contraseña incorrectos");
         }
-
         boolean coincide;
         try {
             coincide = encoder.matches(datos.contrasena(), hash);
@@ -320,27 +329,22 @@ public class AuthController {
             return error(HttpStatus.UNAUTHORIZED,
                     "Correo o contraseña incorrectos");
         }
-
         Long idUsuario = ((Number) usuario.get("idUsuario")).longValue();
         byte[] bytes = new byte[32];
         random.nextBytes(bytes);
         String token = Base64.getUrlEncoder()
                 .withoutPadding()
                 .encodeToString(bytes);
-
         sesiones.put(token, new Sesion(
                 idUsuario,
                 tipoGuardado,
                 Instant.now().plus(1, ChronoUnit.HOURS)
         ));
-
         Map<String, Object> respuesta =
                 respuesta(idUsuario, tipoGuardado, "Inicio de sesión correcto");
         respuesta.put("token", token);
         return ResponseEntity.ok(respuesta);
     }
-
-    // IDENTIFICAR AL USUARIO A PARTIR DEL TOKEN
     public UsuarioAutenticado obtenerUsuarioAutenticado(String autorizacion) {
         if (autorizacion == null || !autorizacion.startsWith("Bearer ")) {
             return null;
@@ -359,8 +363,6 @@ public class AuthController {
                 sesion.tipoCuenta()
         );
     }
-
-    // VALIDACIONES Y METODOS AUXILIARES
     private String validarCuenta(
             String email,
             String contrasena,
@@ -381,8 +383,7 @@ public class AuthController {
     }
     private String convertirCiclo(String ciclo) {
         if (ciclo == null || ciclo.isBlank()) {
-            throw new IllegalArgumentException(
-                    "Hay un ciclo formativo no válido");
+            throw new IllegalArgumentException("Hay un ciclo formativo no válido");
         }
         String valor = Normalizer.normalize(
                 ciclo.trim(), Normalizer.Form.NFD
@@ -408,12 +409,10 @@ public class AuthController {
         if (valor.startsWith("MEDIACION COMUNICATIVA")) {
             return "MEDIACION_COMUNICATIVA";
         }
-        if (valor.startsWith("PROYECTOS DE EDIFICACION")) {
-            return "PROYECTOS_EDIFICACION";
+        if (valor.startsWith("PROYECTOS DE EDIFICACION")) {return "PROYECTOS_EDIFICACION";
         }
         if (valor.equals("OTRO")
-                || valor.equals("OTROS")) {
-            return "OTRO";
+                || valor.equals("OTROS")) {return "OTRO";
         }
         throw new IllegalArgumentException(
                 "Ciclo formativo no reconocido: " + ciclo);
